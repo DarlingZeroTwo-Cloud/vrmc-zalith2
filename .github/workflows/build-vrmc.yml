@@ -59,6 +59,7 @@ jobs:
 
       - name: Build APK (${{ github.event.inputs.variant }})
         run: |
+          chmod +x gradlew
           ./gradlew :ZalithLauncher:assembleDebug \
             -PprojectArch=${{ github.event.inputs.variant }} \
             --console=plain --stacktrace
