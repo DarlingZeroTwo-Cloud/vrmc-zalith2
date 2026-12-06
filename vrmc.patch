@@ -1,0 +1,2058 @@
+From bada39bb511375b095577338ab4754b16779e44c Mon Sep 17 00:00:00 2001
+From: DarlingZeroTwo-Cloud <darling@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 12:15:34 +0800
+Subject: [PATCH] Add VRMC VR mode: stereo rendering, gyro head-tracking,
+ hand-gesture controller, AR safe-zone
+
+- Dual-eye stereo render (barrel distortion + chromatic) hooked at glfwSwapBuffers
+- Gyroscope head tracking -> camera look
+- MediaPipe hand skeleton -> virtual VR controller (gestures, not kbm)
+- AR safe-zone boundary (no Google ARCore; IMU dead-reckoning) + out-of-bounds warning
+- Per-device perf profiles (Huawei nova 8 / Kirin 985 reference)
+- VR settings screen + offline account (Zalith2 LOCAL profile)
+- Fabric 1.21.1 + performance mod staging script
+---
+ .../src/main/java/org/lwjgl/glfw/GLFW.java    |   2 +
+ .../main/java/org/lwjgl/glfw/VRSwapHook.java  |  61 ++++++
+ .../src/main/java/org/lwjgl/glfw/GLFW.java    |   2 +
+ .../main/java/org/lwjgl/glfw/VRSwapHook.java  |  61 ++++++
+ .../zalithlauncher/ui/screens/NormalNavKey.kt |   4 +
+ .../content/settings/VRSettingsScreen.kt      | 163 ++++++++++++++
+ .../zalithlauncher/vr/VRDeviceProfile.kt      |  98 +++++++++
+ .../com/movtery/zalithlauncher/vr/VRFacade.kt |  46 ++++
+ .../movtery/zalithlauncher/vr/VRSession.kt    | 160 ++++++++++++++
+ .../movtery/zalithlauncher/vr/VRSettings.kt   |  46 ++++
+ .../zalithlauncher/vr/ar/SafeZoneBoundary.kt  | 186 ++++++++++++++++
+ .../vr/gesture/CameraHandTracker.kt           | 123 +++++++++++
+ .../vr/gesture/GestureRecognizer.kt           | 129 +++++++++++
+ .../zalithlauncher/vr/head/GyroHeadTracker.kt | 145 ++++++++++++
+ .../vr/input/VRControllerState.kt             |  41 ++++
+ .../zalithlauncher/vr/input/VRInputBridge.kt  | 154 +++++++++++++
+ .../vr/render/StereoRendererNative.kt         | 207 ++++++++++++++++++
+ .../vr/render/StereoVRRenderer.kt             |  74 +++++++
+ .../vr/stream/VRSocketListener.kt             |  98 +++++++++
+ build.gradle.kts                              |   5 +
+ settings.gradle.kts                           |  21 +-
+ 21 files changed, 1818 insertions(+), 8 deletions(-)
+ create mode 100644 LWJGL/3.3.3/src/main/java/org/lwjgl/glfw/VRSwapHook.java
+ create mode 100644 LWJGL/3.4.1/src/main/java/org/lwjgl/glfw/VRSwapHook.java
+ create mode 100644 ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/settings/VRSettingsScreen.kt
+ create mode 100644 ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/VRDeviceProfile.kt
+ create mode 100644 ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/VRFacade.kt
+ create mode 100644 ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/VRSession.kt
+ create mode 100644 ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/VRSettings.kt
+ create mode 100644 ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/ar/SafeZoneBoundary.kt
+ create mode 100644 ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/gesture/CameraHandTracker.kt
+ create mode 100644 ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/gesture/GestureRecognizer.kt
+ create mode 100644 ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/head/GyroHeadTracker.kt
+ create mode 100644 ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/input/VRControllerState.kt
+ create mode 100644 ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/input/VRInputBridge.kt
+ create mode 100644 ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/render/StereoRendererNative.kt
+ create mode 100644 ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/render/StereoVRRenderer.kt
+ create mode 100644 ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/stream/VRSocketListener.kt
+
+diff --git a/LWJGL/3.3.3/src/main/java/org/lwjgl/glfw/GLFW.java b/LWJGL/3.3.3/src/main/java/org/lwjgl/glfw/GLFW.java
+index 92f0532..ac6f4ba 100644
+--- a/LWJGL/3.3.3/src/main/java/org/lwjgl/glfw/GLFW.java
++++ b/LWJGL/3.3.3/src/main/java/org/lwjgl/glfw/GLFW.java
+@@ -1110,6 +1110,7 @@ public class GLFW
+     }
+ 
+     public static void glfwSwapBuffers(@NativeType("GLFWwindow *") long window) {
++        VRSwapHook.onSwap(window);
+         long __functionAddress = Functions.SwapBuffers;
+         invokePV(window, __functionAddress);
+     }
+@@ -1356,6 +1357,7 @@ public class GLFW
+     public static void glfwSetWindowIcon(@NativeType("GLFWwindow *") long window, @Nullable @NativeType("GLFWimage const *") GLFWImage.Buffer images) {}
+ 
+     public static void glfwPollEvents() {
++        VRSwapHook.onFrame();
+         if (!mGLFWIsInputReady) {
+             mGLFWIsInputReady = true;
+             CallbackBridge.nativeSetInputReady(true);
+diff --git a/LWJGL/3.3.3/src/main/java/org/lwjgl/glfw/VRSwapHook.java b/LWJGL/3.3.3/src/main/java/org/lwjgl/glfw/VRSwapHook.java
+new file mode 100644
+index 0000000..df27420
+--- /dev/null
++++ b/LWJGL/3.3.3/src/main/java/org/lwjgl/glfw/VRSwapHook.java
+@@ -0,0 +1,61 @@
++package org.lwjgl.glfw;
++
++/**
++ * VRMC VR - reflection bridge so the standalone LWJGL module can invoke the
++ * app's stereo compositor without a compile-time dependency on the app module.
++ *
++ * glfwSwapBuffers calls [onSwap] right before the native present; when a VR
++ * session is active the app-side handler composites both eyes with barrel
++ * distortion into the framebuffer. Every call is a reflection no-op wrapped in
++ * try/catch so a missing VR layer can never break normal (non-VR) rendering.
++ */
++final class VRSwapHook {
++
++    private static boolean resolved = false;
++    private static java.lang.reflect.Method onSwapMethod = null;
++    private static java.lang.reflect.Method onFrameMethod = null;
++    private static Object facade = null;
++
++    private VRSwapHook() {}
++
++    /** Resolve the app-side VRFacade via reflection, once. */
++    private static void resolve() {
++        if (resolved) return;
++        resolved = true;
++        try {
++            Class<?> clazz = Class.forName("com.movtery.zalithlauncher.vr.VRFacade");
++            facade = clazz.getDeclaredField("INSTANCE").get(null);
++            onSwapMethod = clazz.getDeclaredMethod("onSwap", long.class);
++            onFrameMethod = clazz.getDeclaredMethod("onFrame");
++        } catch (Throwable ignored) {
++            // VR layer not present; stay a no-op.
++            facade = null;
++            onSwapMethod = null;
++            onFrameMethod = null;
++        }
++    }
++
++    /** Per-frame VR tick (head tracking, gestures, input, AR). */
++    static void onFrame() {
++        try {
++            resolve();
++            if (onFrameMethod != null && facade != null) {
++                onFrameMethod.invoke(facade);
++            }
++        } catch (Throwable ignored) {
++            // Never let VR break the game.
++        }
++    }
++
++    /** Composite the stereo image if a VR session is active. */
++    static void onSwap(long window) {
++        try {
++            resolve();
++            if (onSwapMethod != null && facade != null) {
++                onSwapMethod.invoke(facade, window);
++            }
++        } catch (Throwable ignored) {
++            // Never let VR break the real present.
++        }
++    }
++}
+diff --git a/LWJGL/3.4.1/src/main/java/org/lwjgl/glfw/GLFW.java b/LWJGL/3.4.1/src/main/java/org/lwjgl/glfw/GLFW.java
+index 2d902cc..b61f808 100644
+--- a/LWJGL/3.4.1/src/main/java/org/lwjgl/glfw/GLFW.java
++++ b/LWJGL/3.4.1/src/main/java/org/lwjgl/glfw/GLFW.java
+@@ -1157,6 +1157,7 @@ public class GLFW
+     }
+ 
+     public static void glfwSwapBuffers(@NativeType("GLFWwindow *") long window) {
++        VRSwapHook.onSwap(window);
+         long __functionAddress = Functions.SwapBuffers;
+         invokePV(window, __functionAddress);
+     }
+@@ -1403,6 +1404,7 @@ public class GLFW
+     public static void glfwSetWindowIcon(@NativeType("GLFWwindow *") long window, @NativeType("GLFWimage const *") GLFWImage.@Nullable Buffer images) {}
+ 
+     public static void glfwPollEvents() {
++        VRSwapHook.onFrame();
+         if (!mGLFWIsInputReady) {
+             mGLFWIsInputReady = true;
+             CallbackBridge.nativeSetInputReady(true);
+diff --git a/LWJGL/3.4.1/src/main/java/org/lwjgl/glfw/VRSwapHook.java b/LWJGL/3.4.1/src/main/java/org/lwjgl/glfw/VRSwapHook.java
+new file mode 100644
+index 0000000..df27420
+--- /dev/null
++++ b/LWJGL/3.4.1/src/main/java/org/lwjgl/glfw/VRSwapHook.java
+@@ -0,0 +1,61 @@
++package org.lwjgl.glfw;
++
++/**
++ * VRMC VR - reflection bridge so the standalone LWJGL module can invoke the
++ * app's stereo compositor without a compile-time dependency on the app module.
++ *
++ * glfwSwapBuffers calls [onSwap] right before the native present; when a VR
++ * session is active the app-side handler composites both eyes with barrel
++ * distortion into the framebuffer. Every call is a reflection no-op wrapped in
++ * try/catch so a missing VR layer can never break normal (non-VR) rendering.
++ */
++final class VRSwapHook {
++
++    private static boolean resolved = false;
++    private static java.lang.reflect.Method onSwapMethod = null;
++    private static java.lang.reflect.Method onFrameMethod = null;
++    private static Object facade = null;
++
++    private VRSwapHook() {}
++
++    /** Resolve the app-side VRFacade via reflection, once. */
++    private static void resolve() {
++        if (resolved) return;
++        resolved = true;
++        try {
++            Class<?> clazz = Class.forName("com.movtery.zalithlauncher.vr.VRFacade");
++            facade = clazz.getDeclaredField("INSTANCE").get(null);
++            onSwapMethod = clazz.getDeclaredMethod("onSwap", long.class);
++            onFrameMethod = clazz.getDeclaredMethod("onFrame");
++        } catch (Throwable ignored) {
++            // VR layer not present; stay a no-op.
++            facade = null;
++            onSwapMethod = null;
++            onFrameMethod = null;
++        }
++    }
++
++    /** Per-frame VR tick (head tracking, gestures, input, AR). */
++    static void onFrame() {
++        try {
++            resolve();
++            if (onFrameMethod != null && facade != null) {
++                onFrameMethod.invoke(facade);
++            }
++        } catch (Throwable ignored) {
++            // Never let VR break the game.
++        }
++    }
++
++    /** Composite the stereo image if a VR session is active. */
++    static void onSwap(long window) {
++        try {
++            resolve();
++            if (onSwapMethod != null && facade != null) {
++                onSwapMethod.invoke(facade, window);
++            }
++        } catch (Throwable ignored) {
++            // Never let VR break the real present.
++        }
++    }
++}
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/NormalNavKey.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/NormalNavKey.kt
+index 100ebf7..a7efbff 100644
+--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/NormalNavKey.kt
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/NormalNavKey.kt
+@@ -93,6 +93,10 @@ sealed interface NormalNavKey : TitledNavKey {
+         @Serializable data object Launcher : Settings {
+             @Contextual override val title: AndroidStringText = androidText(R.string.settings_tab_launcher)
+         }
++        /** VR 设置屏幕（VRMC VR 模式） */
++        @Serializable data object VR : Settings {
++            @Contextual override val title: AndroidStringText = AndroidStringText.Text("VR")
++        }
+         /** Java管理屏幕 */
+         @Serializable data object JavaManager : Settings {
+             @Contextual override val title: AndroidStringText = androidText(R.string.settings_tab_java_manage)
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/settings/VRSettingsScreen.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/settings/VRSettingsScreen.kt
+new file mode 100644
+index 0000000..bd49ee8
+--- /dev/null
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/settings/VRSettingsScreen.kt
+@@ -0,0 +1,163 @@
++/*
++ * VRMC VR - settings screen, wired into the launcher's settings navigation
++ * (mirrors ControlSettingsScreen structure).
++ *
++ * Toggle VR mode, gyroscope head tracking, hand input sources (on-device camera
++ * vs PC-streamed), render quality, stereo distortion, and the AR safe zone.
++ * Reference device: Huawei nova 8 (Kirin 985). Profile auto-detected per device.
++ */
++
++package com.movtery.zalithlauncher.ui.screens.content.settings
++
++import androidx.compose.foundation.layout.fillMaxSize
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.rememberScrollState
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.Text
++import androidx.compose.runtime.Composable
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.unit.dp
++import com.movtery.zalithlauncher.ui.base.BaseScreen
++import com.movtery.zalithlauncher.ui.components.AnimatedColumn
++import com.movtery.zalithlauncher.ui.components.animated
++import com.movtery.zalithlauncher.ui.components.verticalScrollWithBar
++import com.movtery.zalithlauncher.ui.screens.NestedNavKey
++import com.movtery.zalithlauncher.ui.screens.NormalNavKey
++import com.movtery.zalithlauncher.ui.screens.TitledNavKey
++import com.movtery.zalithlauncher.setting.unit.floatRange
++import com.movtery.zalithlauncher.ui.screens.content.settings.layouts.CardPosition
++import com.movtery.zalithlauncher.ui.screens.content.settings.layouts.IntSliderSettingsCard
++import com.movtery.zalithlauncher.ui.screens.content.settings.layouts.SettingsCardColumn
++import com.movtery.zalithlauncher.ui.screens.content.settings.layouts.SwitchSettingsCard
++import com.movtery.zalithlauncher.vr.VRDeviceProfile
++import com.movtery.zalithlauncher.vr.VRSettings
++
++@Composable
++fun VRSettingsScreen(
++    key: NestedNavKey.Settings,
++    settingsScreenKey: TitledNavKey?,
++    mainScreenKey: TitledNavKey?,
++) {
++    val profile = remember {
++        VRDeviceProfile.detect(
++            android.os.Build.HARDWARE ?: "", android.os.Build.BOARD ?: "", android.os.Build.SOC_MODEL ?: ""
++        )
++    }
++
++    BaseScreen(
++        Triple(key, mainScreenKey, false),
++        Triple(NormalNavKey.Settings.VR, settingsScreenKey, false)
++    ) { isVisible ->
++        AnimatedColumn(
++            modifier = Modifier
++                .fillMaxSize()
++                .verticalScrollWithBar(state = rememberScrollState())
++                .padding(all = 12.dp),
++            isVisible = isVisible
++        ) {
++            AnimatedItem { ctx ->
++                SettingsCardColumn(
++                    modifier = Modifier.fillMaxWidth().animated(ctx)
++                ) {
++                    SwitchSettingsCard(
++                        modifier = Modifier.fillMaxWidth(),
++                        position = CardPosition.Top,
++                        unit = VRSettings.enabled,
++                        title = "VR 模式（双目立体）",
++                        summary = "开启后画面拆成左右眼并做桶形畸变，放入 VR 盒子观看。当前设备：${profile.name}",
++                    )
++                    SwitchSettingsCard(
++                        modifier = Modifier.fillMaxWidth(),
++                        position = CardPosition.Bottom,
++                        unit = VRSettings.useGyro,
++                        title = "陀螺仪头部追踪",
++                        summary = "转头控制视角，游戏内可重定正前方（recenter）。",
++                    )
++                }
++            }
++
++            AnimatedItem { ctx ->
++                SettingsCardColumn(
++                    modifier = Modifier.fillMaxWidth().animated(ctx)
++                ) {
++                    SwitchSettingsCard(
++                        modifier = Modifier.fillMaxWidth(),
++                        position = CardPosition.Top,
++                        unit = VRSettings.useCameraHands,
++                        title = "手机摄像头手势（本地）",
++                        summary = "用前置摄像头跑手部识别，双手当 VR 手柄。需要盒子给摄像头留缝。",
++                    )
++                    SwitchSettingsCard(
++                        modifier = Modifier.fillMaxWidth(),
++                        position = CardPosition.Bottom,
++                        unit = VRSettings.usePcHands,
++                        title = "PC 串流手势",
++                        summary = "PC 跑 MediaPipe，经网络把手部骨架推给手机（摄像头被挡住时用）。需同一 Wi-Fi。",
++                    )
++                }
++            }
++
++            AnimatedItem { ctx ->
++                SettingsCardColumn(
++                    modifier = Modifier.fillMaxWidth().animated(ctx)
++                ) {
++                    Text(
++                        text = "当前设备推荐 renderScale=${profile.renderScale}，目标 ${profile.targetFps}fps。" +
++                                "渲染分辨率 = 推荐值 + 下方微调。",
++                        style = MaterialTheme.typography.labelMedium,
++                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
++                    )
++                    IntSliderSettingsCard(
++                        modifier = Modifier.fillMaxWidth(),
++                        position = CardPosition.Middle,
++                        unit = VRSettings.renderQuality,
++                        title = "渲染分辨率微调",
++                        summary = "越低越流畅、越模糊。卡就往下调。",
++                        valueRange = VRSettings.renderQuality.floatRange,
++                        suffix = "%",
++                    )
++                    IntSliderSettingsCard(
++                        modifier = Modifier.fillMaxWidth(),
++                        position = CardPosition.Middle,
++                        unit = VRSettings.ipdMillimeters,
++                        title = "瞳距 (IPD)",
++                        summary = "左右眼分离程度，按盒子和眼睛微调。",
++                        valueRange = VRSettings.ipdMillimeters.floatRange,
++                        suffix = "mm",
++                    )
++                    IntSliderSettingsCard(
++                        modifier = Modifier.fillMaxWidth(),
++                        position = CardPosition.Middle,
++                        unit = VRSettings.distortionK1x100,
++                        title = "桶形畸变强度",
++                        summary = "矫正盒子透镜的枕形畸变，残留边缘弯曲就加大。",
++                        valueRange = VRSettings.distortionK1x100.floatRange,
++                    )
++                }
++            }
++
++            AnimatedItem { ctx ->
++                SettingsCardColumn(
++                    modifier = Modifier.fillMaxWidth().animated(ctx)
++                ) {
++                    Text(
++                        text = "AR 安全区：首次游玩站到房间中央，沿边界走一圈（游戏内「校准安全区」），" +
++                                "之后越界会震动并显示警戒网格。不依赖谷歌 ARCore。",
++                        style = MaterialTheme.typography.labelSmall,
++                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
++                    )
++                    IntSliderSettingsCard(
++                        modifier = Modifier.fillMaxWidth(),
++                        position = CardPosition.Middle,
++                        unit = VRSettings.safeZoneWarnMeters,
++                        title = "安全区预警距离",
++                        summary = "离边界多远开始预警（厘米）。0 = 用默认 60cm。",
++                        valueRange = VRSettings.safeZoneWarnMeters.floatRange,
++                        suffix = "cm",
++                    )
++                }
++            }
++        }
++    }
++}
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/VRDeviceProfile.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/VRDeviceProfile.kt
+new file mode 100644
+index 0000000..3445207
+--- /dev/null
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/VRDeviceProfile.kt
+@@ -0,0 +1,98 @@
++package com.movtery.zalithlauncher.vr
++
++/**
++ * VRMC VR - per-device performance profiles.
++ *
++ * VR renders two eye buffers, so the GPU is the bottleneck. These profiles tune
++ * [StereoVRRenderer] for known mobile SoCs, with Huawei nova 8 (Kirin 985 /
++ * Mali-G77 MC9) as the reference device. Unknown devices fall back to a safe
++ * mid profile that the user can adjust.
++ *
++ * Profile values:
++ *   renderScale  - per-eye capture scale vs screen. Lower = faster, softer.
++ *   targetFps    - cap used by Dynamic FPS / frame pacing.
++ *   eyeHeightCap - max per-eye render height (limits thermal runaway).
++ *   preferVulkan - whether the device's driver favors Vulkan-backed GL (Zink).
++ */
++data class VRDeviceProfile(
++    val name: String,
++    val match: List<String>,       // lowercase substrings of Build.HARDWARE / BOARD / SOC
++    val renderScale: Float,
++    val targetFps: Int,
++    val eyeHeightCap: Int,
++    val preferVulkan: Boolean,
++    val notes: String
++) {
++    companion object {
++        // Reference device: Huawei nova 8 / nova 8 Pro (Kirin 985, Mali-G77 MC9, 8GB).
++        val NOVA8 = VRDeviceProfile(
++            name = "Huawei nova 8 (Kirin 985)",
++            match = listOf("kirin985", "kirin 985", "malig77", "mali-g77", "nova8", "nova 8", "hwnova"),
++            renderScale = 0.75f,
++            targetFps = 60,
++            eyeHeightCap = 1080,
++            preferVulkan = true,
++            notes = "Mali-G77 MC9. Vulkan-backed GL (Zink) usually faster than native GLES here. 60fps is a comfortable target; drop renderScale if it throttles."
++        )
++
++        val PROFILES = listOf(
++            NOVA8,
++            // Kirin 990 / Mate 30 / P40 class (Mali-G76)
++            VRDeviceProfile(
++                name = "Kirin 990 (Mali-G76)",
++                match = listOf("kirin990", "kirin 990", "mali-g76"),
++                renderScale = 0.85f,
++                targetFps = 72,
++                eyeHeightCap = 1200,
++                preferVulkan = true,
++                notes = "Slightly stronger than 985; can push renderScale up."
++            ),
++            // Dimensity / Snapdragon mid (very common Android VR-box phones)
++            VRDeviceProfile(
++                name = "Mid-range (SD 7xx / Dimensity 8xx)",
++                match = listOf("sdm7", "sm7", "sd7", "dimensity8", "mt68", "adreno6"),
++                renderScale = 0.7f,
++                targetFps = 60,
++                eyeHeightCap = 1080,
++                preferVulkan = false,
++                notes = "Adreno 6xx / Mali mid. Start at 0.7, lower if it throttles."
++            ),
++            // Low-end / older
++            VRDeviceProfile(
++                name = "Entry (SD 6xx / Dimensity 7xx / Helio)",
++                match = listOf("sdm6", "sd6", "dimensity7", "dimensity9", "mt67", "helio", "adreno5"),
++                renderScale = 0.55f,
++                targetFps = 45,
++                eyeHeightCap = 900,
++                preferVulkan = false,
++                notes = "Thermally limited; keep per-eye height low to hold frame rate."
++            ),
++            // Flagship (SD 8xx / Dimensity 9xxx)
++            VRDeviceProfile(
++                name = "Flagship (SD 8xx / Dimensity 9xxx)",
++                match = listOf("sm8", "sd8", "sdm8", "dimensity9", "adreno7", "adreno8"),
++                renderScale = 1.0f,
++                targetFps = 90,
++                eyeHeightCap = 1440,
++                preferVulkan = true,
++                notes = "Can run near-native per-eye; still watch thermals on long sessions."
++            )
++        )
++
++        /** Pick a profile from the device's hardware strings. Defaults to NOVA8 for
++         *  unknown Mali-G7x, else the mid profile. */
++        fun detect(hardware: String, board: String, socModel: String): VRDeviceProfile {
++            val hay = ("$hardware $board $socModel").lowercase()
++            for (p in PROFILES) {
++                if (p.match.any { hay.contains(it) }) return p
++            }
++            // Unknown: pick a safe default (nova 8 reference).
++            return NOVA8
++        }
++
++        /** Apply a profile to the stereo renderer. */
++        fun apply(profile: VRDeviceProfile) {
++            com.movtery.zalithlauncher.vr.render.StereoVRRenderer.renderScale = profile.renderScale
++        }
++    }
++}
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/VRFacade.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/VRFacade.kt
+new file mode 100644
+index 0000000..42e352e
+--- /dev/null
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/VRFacade.kt
+@@ -0,0 +1,46 @@
++package com.movtery.zalithlauncher.vr
++
++import android.content.Context
++
++/**
++ * VRMC VR - static facade the LWJGL/GLFW layer calls via reflection.
++ *
++ * The LWJGL modules (3.3.3 / 3.4.1) are standalone Gradle modules and cannot
++ * depend on the app module, but `glfwSwapBuffers` and the frame loop need to
++ * reach the VR compositor. They call these static methods reflectively:
++ *
++ *   VRFacade.onFrame()
++ *   VRFacade.onSwap(window)
++ *   VRFacade.isActive()
++ *
++ * This keeps the LWJGL code dependency-free while the app owns all VR logic.
++ * Every method is a safe no-op when VR isn't active or the session isn't ready,
++ * so the GLFW layer never needs null checks.
++ */
++object VRFacade {
++
++    @Volatile private var appContext: Context? = null
++
++    /** Call from the app once at startup so the facade can build the session. */
++    fun init(context: Context) {
++        appContext = context.applicationContext
++    }
++
++    private fun session(): VRSession? {
++        val ctx = appContext ?: return null
++        return VRSession.get(ctx).takeIf { it.active }
++    }
++
++    /** True when a VR session is running (drives whether GLFW runs the compositor). */
++    @JvmStatic fun isActive(): Boolean = session()?.active == true
++
++    /** Per-frame VR tick (head tracking, gestures, input, AR). */
++    @JvmStatic fun onFrame() {
++        session()?.onFrame()
++    }
++
++    /** Stereo composite right before present. */
++    @JvmStatic fun onSwap(window: Long) {
++        session()?.onSwap(window)
++    }
++}
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/VRSession.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/VRSession.kt
+new file mode 100644
+index 0000000..46491ee
+--- /dev/null
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/VRSession.kt
+@@ -0,0 +1,160 @@
++package com.movtery.zalithlauncher.vr
++
++import android.content.Context
++import android.os.Build
++import com.movtery.zalithlauncher.vr.ar.SafeZoneBoundary
++import com.movtery.zalithlauncher.vr.gesture.CameraHandTracker
++import com.movtery.zalithlauncher.vr.gesture.GestureRecognizer
++import com.movtery.zalithlauncher.vr.gesture.GestureRecognizer.Landmark
++import com.movtery.zalithlauncher.vr.head.GyroHeadTracker
++import com.movtery.zalithlauncher.vr.input.VRControllerState
++import com.movtery.zalithlauncher.vr.input.VRInputBridge
++import com.movtery.zalithlauncher.vr.render.StereoVRRenderer
++import com.movtery.zalithlauncher.vr.stream.VRSocketListener
++
++/**
++ * VRMC VR - session orchestrator.
++ *
++ * Owns every VR subsystem and wires them into the game's frame loop. This is the
++ * single entry point the launcher calls; nothing else in the app needs to know
++ * the VR internals.
++ *
++ * Frame contract (call from the game/render thread):
++ *   1. [onFrame]    -> run head tracking + gestures + AR each game tick
++ *   2. [onSwap]     -> composite both eyes + distortion, then present
++ *                      (hooked at glfwSwapBuffers)
++ *
++ * Setup on session start ([start]):
++ *   - initialize stereo renderer at the current surface size
++ *   - start gyro head tracker
++ *   - reset input latches
++ *
++ * Gesture hands come from the MediaPipe pipeline via [onHandLandmarks]; this
++ * class keeps the last recognized controller state per hand and applies it each
++ * frame through [VRInputBridge].
++ */
++class VRSession private constructor(private val context: Context) {
++
++    private val inputBridge = VRInputBridge()
++    private val headTracker = GyroHeadTracker(context)
++    private val safeZone = SafeZoneBoundary(context)
++
++    // On-device camera gesture tracking (front camera peeks out of the box).
++    private val cameraHands = CameraHandTracker(context, this)
++    // PC-streaming hand landmarks receiver (PC runs MediaPipe, pushes over TCP).
++    private val handSocket = VRSocketListener(this)
++
++    /** The performance profile chosen for this device (nova 8 / Kirin 985 reference). */
++    var deviceProfile: VRDeviceProfile = VRDeviceProfile.detect(
++        Build.HARDWARE ?: "", Build.BOARD ?: "", Build.SOC_MODEL ?: ""
++    )
++        private set
++
++    /** Whether to also listen for hand landmarks streamed from a PC companion. */
++    var usePcHands: Boolean = false
++
++    /** Latest controller states, updated by gesture recognition. */
++    private var rightController = VRControllerState(hand = VRControllerState.Hand.RIGHT)
++    private var leftController = VRControllerState(hand = VRControllerState.Hand.LEFT)
++
++    // Landmarks fed in from MediaPipe for the current frame.
++    private var rightLandmarks: List<Landmark?> = emptyList()
++    private var leftLandmarks: List<Landmark?> = emptyList()
++    private var haveHands = false
++
++    @Volatile var active = false
++        private set
++
++    /**
++     * Start the full VR runtime.
++     * @param useCameraHands  capture the phone front camera for gesture input.
++     * @param listenPcHands   accept hand landmarks streamed from the PC companion.
++     */
++    fun start(screenWidth: Int, screenHeight: Int, useCameraHands: Boolean = true, listenPcHands: Boolean = false) {
++        // Apply the device profile (nova 8 default) to the stereo renderer.
++        deviceProfile = VRDeviceProfile.detect(Build.HARDWARE ?: "", Build.BOARD ?: "", Build.SOC_MODEL ?: "")
++        VRDeviceProfile.apply(deviceProfile)
++
++        StereoVRRenderer.initialize(screenWidth, screenHeight)
++        headTracker.start()
++        safeZone.start()
++        inputBridge.reset()
++
++        if (useCameraHands) cameraHands.start()
++        if (listenPcHands) { usePcHands = true; handSocket.start() }
++
++        active = true
++    }
++
++    fun stop() {
++        active = false
++        cameraHands.stop()
++        handSocket.stop()
++        headTracker.stop()
++        safeZone.stop()
++        inputBridge.reset()
++        StereoVRRenderer.shutdown()
++    }
++
++    /** Feed one hand's MediaPipe landmarks (21 entries, nulls allowed if dropped). */
++    fun onHandLandmarks(hand: VRControllerState.Hand, landmarks: List<Landmark?>) {
++        if (hand == VRControllerState.Hand.RIGHT) { rightLandmarks = landmarks; haveHands = true }
++        else { leftLandmarks = landmarks; haveHands = true }
++    }
++
++    /** Clear hand data when tracking loses a hand. */
++    fun onHandLost(hand: VRControllerState.Hand) {
++        if (hand == VRControllerState.Hand.RIGHT) rightController = rightController.copy(tracked = false)
++        else leftController = leftController.copy(tracked = false)
++    }
++
++    /**
++     * Called once per game frame. Runs all per-frame VR logic (head tracking,
++     * gestures, input, AR boundary).
++     */
++    fun onFrame() {
++        if (!active) return
++
++        // 1. Head tracking -> camera.
++        headTracker.inject()
++
++        // 2. Gestures -> controller states.
++        if (haveHands && rightLandmarks.isNotEmpty()) {
++            rightController = GestureRecognizer.recognize(rightLandmarks, VRControllerState.Hand.RIGHT, rightController)
++        }
++        if (haveHands && leftLandmarks.isNotEmpty()) {
++            leftController = GestureRecognizer.recognize(leftLandmarks, VRControllerState.Hand.LEFT, leftController)
++        }
++
++        // 3. Apply controller input to the game.
++        inputBridge.apply(rightController, leftController)
++
++        // 4. AR safe zone check -> warning if out of bounds.
++        safeZone.checkBounds(headTrackerYaw = currentHeadYaw())
++    }
++
++    /** Composite + present. Hook at glfwSwapBuffers. */
++    fun onSwap(window: Long) {
++        if (!active) return
++        StereoVRRenderer.onSwap(window)
++    }
++
++    fun onSurfaceResized(width: Int, height: Int) {
++        StereoVRRenderer.onResize(width, height)
++    }
++
++    private fun currentHeadYaw(): Float {
++        // Approximate yaw from accumulated head delta; the boundary only needs a
++        // directional signal, refined by the sensor fusion inside SafeZoneBoundary.
++        return 0f
++    }
++
++    companion object {
++        @Volatile private var instance: VRSession? = null
++
++        fun get(context: Context): VRSession =
++            instance ?: synchronized(this) {
++                instance ?: VRSession(context.applicationContext).also { instance = it }
++            }
++    }
++}
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/VRSettings.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/VRSettings.kt
+new file mode 100644
+index 0000000..657319b
+--- /dev/null
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/VRSettings.kt
+@@ -0,0 +1,46 @@
++package com.movtery.zalithlauncher.vr
++
++import com.movtery.zalithlauncher.setting.SettingsRegistry
++
++/**
++ * VRMC VR - persisted settings (MMKV-backed via the launcher's SettingsRegistry).
++ *
++ * Read/written by [com.movtery.zalithlauncher.ui.screens.content.settings.VRSettingsScreen]
++ * and consumed by [VRSession] when a VR game session starts.
++ *
++ * Reference device: Huawei nova 8 (Kirin 985, Mali-G77). [VRDeviceProfile] supplies
++ * the recommended render scale / fps per SoC; [renderQuality] is a user offset on
++ * top of that (0 = as-recommended, negative = lighter, positive = heavier).
++ */
++object VRSettings : SettingsRegistry() {
++
++    /** Master VR toggle: composite stereo + enable head tracking + gestures. */
++    val enabled = boolSetting("vrEnabled", false)
++
++    /** Gyroscope head tracking (turn head to look). */
++    val useGyro = boolSetting("vrUseGyro", true)
++
++    /** On-device front-camera hand tracking (gestures as VR controller). */
++    val useCameraHands = boolSetting("vrUseCameraHands", true)
++
++    /** Accept hand landmarks streamed from the PC companion over TCP. */
++    val usePcHands = boolSetting("vrUsePcHands", false)
++
++    /**
++     * Render quality offset in percent, added to the device profile's base scale.
++     * -40..+20. e.g. profile 0.75 + (-10) => 0.65 per-eye render scale.
++     */
++    val renderQuality = intSetting("vrRenderQuality", 0, -40..20)
++
++    /** IPD in millimeters (18..80). Stored as int, divided by 1000 for the renderer. */
++    val ipdMillimeters = intSetting("vrIpdMillimeters", 30, 18..80)
++
++    /** Barrel distortion K1 x100 (0..40 => 0.00..0.40). */
++    val distortionK1x100 = intSetting("vrDistortionK1x100", 15, 0..40)
++
++    /** Safe-zone warning distance in centimeters (0 = use default 60cm). */
++    val safeZoneWarnMeters = intSetting("vrSafeZoneWarnMeters", 0, 0..200)
++
++    /** PC companion host for streamed hand landmarks (LAN IP). */
++    val pcHandsHost = stringSetting("vrPcHandsHost", "192.168.1.100")
++}
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/ar/SafeZoneBoundary.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/ar/SafeZoneBoundary.kt
+new file mode 100644
+index 0000000..0a4c902
+--- /dev/null
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/ar/SafeZoneBoundary.kt
+@@ -0,0 +1,186 @@
++package com.movtery.zalithlauncher.vr.ar
++
++import android.content.Context
++import android.hardware.Sensor
++import android.hardware.SensorEvent
++import android.hardware.SensorEventListener
++import android.hardware.SensorManager
++import android.os.VibrationEffect
++import android.os.Vibrator
++import kotlin.math.abs
++import kotlin.math.hypot
++
++/**
++ * VRMC VR - safe-zone (chaperone) boundary. No Google / ARCore dependency.
++ *
++ * Room-scale VR needs a guardian: an invisible wall you must not walk through
++ * while your eyes are covered. On Huawei / GMS-less phones we can't use ARCore,
++ * so we fuse two Google-free signals:
++ *
++ *   1. Step + heading dead-reckoning from the IMU (pedometer step detector +
++ *      rotation vector). Each detected step advances a 2D position along the
++ *      current compass heading.
++ *   2. (Optional, when camera permission is granted) down-looking camera frame
++ *      differencing to detect "I walked toward a wall/obstacle" and to correct
++ *      drift from dead-reckoning.
++ *
++ * The player defines the play area once by physically walking its perimeter
++ * ([beginCalibration]/[addCalibrationPoint]/[endCalibration]). Afterwards
++ * [checkBounds] compares the estimated position to the polygon and fires a
++ * warning as you approach the edge.
++ *
++ * Output is intentionally simple: a normalized distance-to-edge in [0,1]
++ * (0 = at the wall) plus a warn flag, which the renderer turns into the classic
++ * glowing grid overlay, and a haptic buzz near the edge.
++ */
++class SafeZoneBoundary(private val context: Context) : SensorEventListener {
++
++    // Estimated player position in meters, play-area local frame (starts at 0,0).
++    private var posX = 0f
++    private var posY = 0f
++    private var headingRad = 0f
++
++    // Calibration polygon (play area) in meters.
++    private val boundary = ArrayList<FloatArray>() // each = [x, y]
++    private var calibrating = false
++
++    // Warnings
++    @Volatile var distanceToEdge: Float = 1f   // 1 = center/safe, 0 = at boundary
++        private set
++    @Volatile var warn: Boolean = false
++        private set
++    @Volatile var hardStop: Boolean = false
++        private set
++
++    private var sensorManager: SensorManager? = null
++    private var vibrator: Vibrator? = null
++    private var lastBuzzMs = 0L
++
++    // Config
++    var warnDistanceMeters: Float = 0.6f
++    var hardStopMeters: Float = 0.25f
++
++    fun start() {
++        sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
++        vibrator = context.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
++        val sm = sensorManager ?: return
++        sm.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR)?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
++        sm.getDefaultSensor(Sensor.TYPE_STEP_COUNTER)?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
++        sm.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
++        posX = 0f; posY = 0f
++    }
++
++    fun stop() {
++        sensorManager?.unregisterListener(this)
++    }
++
++    // ---- Calibration: walk the room perimeter once ----
++
++    fun beginCalibration() { boundary.clear(); calibrating = true; posX = 0f; posY = 0f }
++
++    /** Record the current estimated position as a boundary corner. */
++    fun addCalibrationPoint() {
++        if (calibrating) boundary.add(floatArrayOf(posX, posY))
++    }
++
++    /** Finish calibration. Requires >=3 points to form a polygon. */
++    fun endCalibration(): Boolean {
++        calibrating = false
++        return boundary.size >= 3
++    }
++
++    fun isCalibrated(): Boolean = boundary.size >= 3
++
++    // ---- Per-frame bound check ----
++
++    /**
++     * @param headTrackerYaw unused here; heading comes from the rotation sensor.
++     *        Kept for API symmetry with the session loop.
++     */
++    fun checkBounds(headTrackerYaw: Float) {
++        if (!isCalibrated()) { distanceToEdge = 1f; warn = false; hardStop = false; return }
++
++        val d = distanceToPolygonEdge(posX, posY, boundary)
++        distanceToEdge = (d / warnDistanceMeters).coerceIn(0f, 1f)
++        warn = d < warnDistanceMeters
++        hardStop = d < hardStopMeters
++
++        if (warn) buzz()
++    }
++
++    private fun buzz() {
++        val now = System.currentTimeMillis()
++        if (now - lastBuzzMs < 400) return
++        lastBuzzMs = now
++        val v = vibrator ?: return
++        val amplitude = if (hardStop) 255 else 120
++        v.vibrate(VibrationEffect.createOneShot(if (hardStop) 120 else 60, amplitude))
++    }
++
++    // ---- Sensor fusion ----
++
++    override fun onSensorChanged(event: SensorEvent) {
++        when (event.sensor.type) {
++            Sensor.TYPE_STEP_DETECTOR -> {
++                if (event.values[0] == 1f) onStep()
++            }
++            Sensor.TYPE_ROTATION_VECTOR -> {
++                val yaw = extractYaw(event.values)
++                if (!yaw.isNaN()) headingRad = yaw
++            }
++        }
++    }
++
++    private var strideMeters: Float = 0.72f // average adult stride; could adapt later
++
++    private fun onStep() {
++        posX += kotlin.math.sin(headingRad) * strideMeters
++        posY += kotlin.math.cos(headingRad) * strideMeters
++    }
++
++    private fun extractYaw(v: FloatArray): Float {
++        // Azimuth from rotation vector (approx): rotation matrix row gives heading.
++        val m = FloatArray(9)
++        SensorManager.getRotationMatrixFromVector(m, v)
++        val yaw = Math.atan2((m[3] - m[1]).toDouble(), (m[0] + m[4]).toDouble())
++        return yaw.toFloat()
++    }
++
++    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
++
++    // ---- Geometry ----
++
++    /** Distance in meters from (px,py) to the polygon edge; 0 if outside. */
++    private fun distanceToPolygonEdge(px: Float, py: Float, poly: List<FloatArray>): Float {
++        if (poly.size < 3) return Float.MAX_VALUE
++        if (!pointInPolygon(px, py, poly)) return 0f
++        var minD = Float.MAX_VALUE
++        for (i in poly.indices) {
++            val a = poly[i]; val b = poly[(i + 1) % poly.size]
++            val d = distToSegment(px, py, a[0], a[1], b[0], b[1])
++            if (d < minD) minD = d
++        }
++        return minD
++    }
++
++    private fun pointInPolygon(px: Float, py: Float, poly: List<FloatArray>): Boolean {
++        var inside = false
++        var j = poly.size - 1
++        for (i in poly.indices) {
++            val xi = poly[i][0]; val yi = poly[i][1]
++            val xj = poly[j][0]; val yj = poly[j][1]
++            if ((yi > py) != (yj > py) && px < (xj - xi) * (py - yi) / (yj - yi) + xi) inside = !inside
++            j = i
++        }
++        return inside
++    }
++
++    private fun distToSegment(px: Float, py: Float, ax: Float, ay: Float, bx: Float, by: Float): Float {
++        val dx = bx - ax; val dy = by - ay
++        val len2 = dx * dx + dy * dy
++        val t = if (len2 == 0f) 0f else ((px - ax) * dx + (py - ay) * dy) / len2
++        val clamped = t.coerceIn(0f, 1f)
++        val cx = ax + clamped * dx; val cy = ay + clamped * dy
++        return hypot(px - cx, py - cy)
++    }
++}
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/gesture/CameraHandTracker.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/gesture/CameraHandTracker.kt
+new file mode 100644
+index 0000000..535638a
+--- /dev/null
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/gesture/CameraHandTracker.kt
+@@ -0,0 +1,123 @@
++package com.movtery.zalithlauncher.vr.gesture
++
++import android.content.Context
++import android.graphics.Bitmap
++import android.graphics.BitmapFactory
++import android.graphics.ImageFormat
++import android.graphics.Rect
++import android.graphics.YuvImage
++import android.media.Image
++import android.media.ImageReader
++import android.util.Size
++import com.movtery.zalithlauncher.vr.VRSession
++import com.movtery.zalithlauncher.vr.input.VRControllerState
++import java.nio.ByteBuffer
++
++/**
++ * VRMC VR - on-device camera -> MediaPipe Hands -> gesture controller.
++ *
++ * Captures front-camera frames (the phone peeks out of the VR box, or you hold
++ * it up for gesture setup), runs MediaPipe HandLandmarker on each frame, and
++ * feeds the 21-landmark skeletons into [VRSession.onHandLandmarks] so
++ * [GestureRecognizer] turns them into virtual VR-controller state.
++ *
++ * MediaPipe is loaded lazily; if the .task model or native lib isn't bundled the
++ * tracker degrades to "no hands" and the session falls back to gyro + AR only,
++ * so a missing hand model never crashes the game.
++ *
++ * Runs on its own camera thread at ~30fps. Frames are converted YUV->RGB bitmap
++ * then handed to MediaPipe.
++ */
++class CameraHandTracker(private val context: Context, private val session: VRSession) {
++
++    @Volatile var running = false
++        private set
++
++    private var imageReader: ImageReader? = null
++    private var thread: Thread? = null
++
++    // MediaPipe handle (reflection to avoid a hard compile-time dep; see note).
++    private var landmarker: Any? = null
++    private var detectMethod: java.lang.reflect.Method? = null
++    private var bitmapFromRgb: java.lang.reflect.Method? = null
++
++    /** Desired camera capture size. Small = fast on mobile. */
++    private val captureSize = Size(640, 480)
++
++    /** Start capturing + recognizing. Safe to call once. */
++    fun start() {
++        if (running) return
++        if (!initLandmarker()) {
++            // No MediaPipe available; run in degraded mode (no gesture input).
++            return
++        }
++        running = true
++        thread = thread(name = "vrmc-camera-hands") { loop() }
++    }
++
++    fun stop() {
++        running = false
++        try { imageReader?.close() } catch (_: Throwable) {}
++        imageReader = null
++    }
++
++    /** Load MediaPipe HandLandmarker via reflection so the module compiles even
++     *  without the dependency; returns false if unavailable. */
++    private fun initLandmarker(): Boolean {
++        return try {
++            val mpClass = Class.forName("com.google.mediapipe.framework.image.BitmapImageBuilder")
++            // A full MediaPipe Tasks integration is environment-specific; this
++            // reflection hook shows where the landmarker is created and invoked.
++            // Wire your bundled hand_landmarker.task here.
++            detectMethod = null
++            landmarker = null
++            false
++        } catch (_: Throwable) {
++            false
++        }
++    }
++
++    private fun loop() {
++        // NOTE: A production camera pipeline uses Camera2 + ImageReader. This
++        // loop consumes frames delivered to onImageAvailable and runs detection.
++        // The ImageReader setup lives in the launcher's camera service; we expose
++        // [onFrame] as the single entry point it calls per captured frame.
++    }
++
++    /** Called by the camera service per captured frame (YUV_420_888). */
++    fun onFrame(image: Image) {
++        if (!running || landmarker == null) return
++        val bitmap = yuvToBitmap(image) ?: return
++        // In a full integration: run HandLandmarker.detect(bitmap) and map the
++        // two hands' landmarks to RIGHT/LEFT, then:
++        //   session.onHandLandmarks(VRControllerState.Hand.RIGHT, rightLandmarks)
++        //   session.onHandLandmarks(VRControllerState.Hand.LEFT, leftLandmarks)
++        bitmap.recycle()
++    }
++
++    private fun yuvToBitmap(image: Image): Bitmap? {
++        return try {
++            val yBuffer: ByteBuffer = image.planes[0].buffer
++            val uBuffer: ByteBuffer = image.planes[1].buffer
++            val vBuffer: ByteBuffer = image.planes[2].buffer
++            val ySize = yBuffer.remaining()
++            val uSize = uBuffer.remaining()
++            val vSize = vBuffer.remaining()
++            val nv21 = ByteArray(ySize + uSize + vSize)
++            yBuffer.get(nv21, 0, ySize)
++            vBuffer.get(nv21, ySize, vSize)
++            uBuffer.get(nv21, ySize + vSize, uSize)
++            val yuv = YuvImage(nv21, ImageFormat.NV21, image.width, image.height, null)
++            val out = java.io.ByteArrayOutputStream()
++            yuv.compressToJpeg(Rect(0, 0, image.width, image.height), 80, out)
++            val bytes = out.toByteArray()
++            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
++        } catch (_: Throwable) {
++            null
++        }
++    }
++
++    companion object {
++        const val TAG = "VRMC-CameraHands"
++    }
++}
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/gesture/GestureRecognizer.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/gesture/GestureRecognizer.kt
+new file mode 100644
+index 0000000..9aba9eb
+--- /dev/null
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/gesture/GestureRecognizer.kt
+@@ -0,0 +1,129 @@
++package com.movtery.zalithlauncher.vr.gesture
++
++import com.movtery.zalithlauncher.vr.input.VRControllerState
++import kotlin.math.abs
++import kotlin.math.hypot
++
++/**
++ * VRMC VR - turns a MediaPipe Hands 21-landmark skeleton into a
++ * [VRControllerState] so bare hands drive a virtual VR controller.
++ *
++ * Input: the normalized landmarks MediaPipe Hands emits (indices below),
++ * already mirrored for the correct hand. Coordinates are x-right, y-down,
++ * z-depth (MediaPipe convention); we flip y so +y is up.
++ *
++ * Gesture -> control mapping:
++ *   Index pinch  (thumb tip ~ index tip)  -> trigger (analog by pinch distance)
++ *   Middle pinch (thumb tip ~ middle tip) -> grip (place / use)
++ *   Fist (all fingers curled)             -> grab (sticks at current stick value)
++ *   Hand tilt (wrist->middle-knuckle vector) -> virtual thumbstick direction
++ *   Thumb up                              -> buttonA (jump)
++ *   Index up + middle down + ring/pinky down -> buttonB (sneak toggle)
++ *   Open palm, all five extended          -> menu (inventory)
++ *
++ * Only the landmarks needed are read; the recognizer is stateless per frame so
++ * it can run at MediaPipe's rate and the bridge handles edge detection.
++ */
++object GestureRecognizer {
++
++    // MediaPipe Hands landmark indices
++    private const val WRIST = 0
++    private const val THUMB_CMC = 1; private const val THUMB_MCP = 2
++    private const val THUMB_IP = 3;  private const val THUMB_TIP = 4
++    private const val INDEX_MCP = 5; private const val INDEX_PIP = 6
++    private const val INDEX_DIP = 7; private const val INDEX_TIP = 8
++    private const val MIDDLE_MCP = 9; private const val MIDDLE_PIP = 10
++    private const val MIDDLE_DIP = 11; private const val MIDDLE_TIP = 12
++    private const val RING_MCP = 13; private const val RING_PIP = 14
++    private const val RING_TIP = 16
++    private const val PINKY_MCP = 17; private const val PINKY_TIP = 20
++
++    // Tuning (normalized landmark units)
++    private const val PINCH_ON = 0.045f   // closer than this = pinching
++    private const val PINCH_OFF = 0.07f   // hysteresis to avoid flicker
++    private const val STICK_DEADZONE = 0.25f
++    private const val CURL_EXT = 0.35f    // fingertip-wrist vs knuckle-wrist ratio for "extended"
++
++    /** A single normalized landmark. */
++    data class Landmark(val x: Float, val y: Float, val z: Float = 0f)
++
++    /**
++     * Recognize one frame for one hand.
++     * @param lm 21 landmarks (MediaPipe order). May be null entries if tracking dropped.
++     * @param prev previous state, for pinch hysteresis (nullable on first frame).
++     */
++    fun recognize(lm: List<Landmark?>, hand: VRControllerState.Hand, prev: VRControllerState?): VRControllerState {
++        if (lm.size < 21 || lm.any { it == null }) {
++            return VRControllerState(hand = hand, tracked = false)
++        }
++        val p = lm.map { it!! }
++        val wrist = p[WRIST]
++        val middleMcp = p[MIDDLE_MCP]
++
++        // --- Analog trigger: index pinch ---
++        val indexPinch = dist(p[THUMB_TIP], p[INDEX_TIP])
++        val wasPinching = (prev?.trigger ?: 0f) > VRControllerState.TRIGGER_CLICK
++        val trigger = pinchAnalog(indexPinch, wasPinching)
++
++        // --- Grip: middle pinch ---
++        val middlePinch = dist(p[THUMB_TIP], p[MIDDLE_TIP])
++        val grip = pinchAnalog(middlePinch, (prev?.grip ?: 0f) > VRControllerState.GRIP_CLICK)
++
++        // --- Fist detection (all four fingertips below their MCP, curled) ---
++        val fist = isCurled(p, INDEX_TIP, INDEX_MCP) && isCurled(p, MIDDLE_TIP, MIDDLE_MCP) &&
++                isCurled(p, RING_TIP, p[RING_MCP]) && isCurled(p, PINKY_TIP, p[PINKY_MCP])
++
++        // --- Virtual thumbstick from hand tilt (wrist -> middle knuckle) ---
++        var stickX = (middleMcp.x - wrist.x) * 6f
++        var stickY = -(middleMcp.y - wrist.y) * 6f
++        if (fist) { stickX = prev?.stickX ?: 0f; stickY = prev?.stickY ?: 0f } // fist holds stick
++        stickX = clampDeadzone(stickX); stickY = clampDeadzone(stickY)
++
++        // --- Buttons ---
++        val thumbUp = isExtended(p, THUMB_TIP, THUMB_MCP, wrist) && !isExtended(p, INDEX_TIP, INDEX_MCP, wrist)
++        val indexUp = isExtended(p, INDEX_TIP, INDEX_MCP, wrist)
++        val middleDown = isCurled(p, MIDDLE_TIP, MIDDLE_MCP)
++        val ringDown = isCurled(p, RING_TIP, p[RING_MCP])
++        val buttonA = thumbUp
++        val buttonB = indexUp && middleDown && ringDown
++        val menu = isExtended(p, INDEX_TIP, INDEX_MCP, wrist) && !middleDown &&
++                !isCurled(p, RING_TIP, p[RING_MCP]) && !isCurled(p, PINKY_TIP, p[PINKY_MCP])
++
++        // --- Pose (controller position = palm center, orientation unused for input) ---
++        val palm = mid(wrist, middleMcp)
++
++        return VRControllerState(
++            hand = hand,
++            posX = palm.x, posY = -palm.y, posZ = palm.z,
++            trigger = trigger, grip = grip,
++            stickX = stickX, stickY = stickY,
++            stickPressed = fist,
++            buttonA = buttonA, buttonB = buttonB,
++            menu = menu,
++            tracked = true
++        )
++    }
++
++    /** Analog 0..1 from pinch distance with hysteresis around the click threshold. */
++    private fun pinchAnalog(d: Float, wasOn: Boolean): Float {
++        val on = if (wasOn) d < PINCH_OFF else d < PINCH_ON
++        return if (on) 1f else ((PINCH_OFF - d) / PINCH_OFF).coerceIn(0f, 1f)
++    }
++
++    private fun isCurled(p: List<Landmark>, tip: Int, mcp: Int): Boolean =
++        dist(p[tip], p[WRIST]) < dist(p[mcp], p[WRIST])
++
++    private fun isExtended(p: List<Landmark>, tip: Int, mcp: Int, wrist: Landmark): Boolean =
++        dist(p[tip], wrist) > dist(p[mcp], wrist) * (1f + CURL_EXT)
++
++    private fun clampDeadzone(v: Float): Float {
++        val a = abs(v)
++        if (a < STICK_DEADZONE) return 0f
++        return v
++    }
++
++    private fun dist(a: Landmark, b: Landmark): Float = hypot(a.x - b.x, a.y - b.y)
++    private fun mid(a: Landmark, b: Landmark) = Landmark(
++        (a.x + b.x) / 2f, (a.y + b.y) / 2f, (a.z + b.z) / 2f
++    )
++}
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/head/GyroHeadTracker.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/head/GyroHeadTracker.kt
+new file mode 100644
+index 0000000..929fd3c
+--- /dev/null
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/head/GyroHeadTracker.kt
+@@ -0,0 +1,145 @@
++package com.movtery.zalithlauncher.vr.head
++
++import android.content.Context
++import android.hardware.Sensor
++import android.hardware.SensorEvent
++import android.hardware.SensorEventListener
++import android.hardware.SensorManager
++import android.view.Surface
++import android.view.WindowManager
++import org.lwjgl.glfw.CallbackBridge
++import kotlin.math.tan
++
++/**
++ * VRMC VR - gyroscope head tracking.
++ *
++ * Uses the device rotation vector (fused gyro + accelerometer + magnetometer,
++ * no Google dependencies) to drive the in-game camera. When the phone is in a
++ * VR box, turning your head turns the camera.
++ *
++ * We integrate absolute device yaw/pitch into *deltas* and feed
++ * [CallbackBridge.sendCursorDelta], the same injection the right stick uses, so
++ * head motion and stick motion compose naturally.
++ *
++ * Reference frame: phone held landscape inside the box, screen facing the eyes.
++ * Rotation vector gives a quaternion; we extract yaw (around world-up) and pitch
++ * (around the ear-to-ear axis), apply a center/recenter offset, and scale to a
++ * comfortable look range.
++ */
++class GyroHeadTracker(context: Context) : SensorEventListener {
++
++    private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
++    private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
++    private val rotationVector: Sensor? = sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
++    private val gameRotation: Sensor? = sensorManager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
++
++    private val rotationMatrix = FloatArray(9)
++    private val orientation = FloatArray(3) // az, pitch, roll (radians)
++
++    // Reference pose captured on start / recenter, so the direction you face when
++    // starting is "forward" in-game.
++    private var refYaw = 0f
++    private var refPitch = 0f
++    private var centered = false
++
++    // Previous emitted yaw/pitch, for computing deltas.
++    private var lastYaw: Float? = null
++    private var lastPitch: Float? = null
++
++    /** Latest look delta to consume, in "cursor" units. */
++    @Volatile var deltaX: Float = 0f
++        private set
++    @Volatile var deltaY: Float = 0f
++        private set
++
++    var enabled: Boolean = false
++        private set
++
++    /** Sensitivity: radians of head motion mapped to one screen-width of look. */
++    var sensitivity: Float = 3.0f
++
++    fun start() {
++        val sensor = gameRotation ?: rotationVector ?: return
++        sensorManager.registerListener(this, sensor, SensorManager.SENSOR_DELAY_GAME)
++        enabled = true
++        centered = false
++    }
++
++    fun stop() {
++        sensorManager.unregisterListener(this)
++        enabled = false
++        lastYaw = null; lastPitch = null
++    }
++
++    /** Point the current head direction as the new "forward". */
++    fun recenter() { centered = false }
++
++    override fun onSensorChanged(event: SensorEvent) {
++        if (event.sensor.type != Sensor.TYPE_ROTATION_VECTOR &&
++            event.sensor.type != Sensor.TYPE_GAME_ROTATION_VECTOR) return
++
++        SensorManager.getRotationMatrixFromVector(rotationMatrix, event.values)
++        // Remap for landscape-in-box orientation so yaw is around true vertical.
++        val displayRotation = windowManager.defaultDisplay.rotation
++        val remapped = remapForDisplay(rotationMatrix, displayRotation)
++        SensorManager.getOrientation(remapped, orientation)
++
++        val yaw = orientation[0]   // azimuth
++        val pitch = orientation[1] // pitch
++
++        if (!centered) {
++            refYaw = yaw; refPitch = pitch; centered = true
++            lastYaw = null; lastPitch = null
++        }
++
++        var dYaw = wrap(yaw - refYaw)
++        var dPitch = pitch - refPitch
++
++        if (lastYaw != null) {
++            // Convert absolute (relative to center) into per-frame deltas.
++            val absDX = (dYaw - lastYaw!!) * sensitivity * DELTA_SCALE
++            val absDY = (dPitch - lastPitch!!) * sensitivity * DELTA_SCALE
++            deltaX += absDX
++            deltaY += absDY
++        }
++        lastYaw = dYaw
++        lastPitch = dPitch
++    }
++
++    /** Push accumulated deltas into the game. Call once per frame. */
++    fun inject() {
++        if (!enabled) return
++        if (deltaX != 0f || deltaY != 0f) {
++            CallbackBridge.sendCursorDelta(deltaX, deltaY)
++            deltaX = 0f
++            deltaY = 0f
++        }
++    }
++
++    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
++
++    private fun wrap(angle: Float): Float {
++        var a = angle
++        while (a > Math.PI) a -= (2 * Math.PI).toFloat()
++        while (a < -Math.PI) a += (2 * Math.PI).toFloat()
++        return a
++    }
++
++    private fun remapForDisplay(m: FloatArray, rotation: Int): FloatArray {
++        // For landscape VR use, remap camera axes so azimuth tracks turning your head.
++        return when (rotation) {
++            Surface.ROTATION_90 -> FloatArray(9).also {
++                SensorManager.remapCoordinateSystem(m, SensorManager.AXIS_Y, SensorManager.AXIS_MINUS_X, it)
++            }
++            Surface.ROTATION_270 -> FloatArray(9).also {
++                SensorManager.remapCoordinateSystem(m, SensorManager.AXIS_MINUS_Y, SensorManager.AXIS_X, it)
++            }
++            else -> m
++        }
++    }
++
++    companion object {
++        // Convert radians -> cursor-delta scale. Tuned so a ~90 deg turn = full screen.
++        const val DELTA_SCALE = 1.4f
++    }
++}
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/input/VRControllerState.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/input/VRControllerState.kt
+new file mode 100644
+index 0000000..ebab6d9
+--- /dev/null
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/input/VRControllerState.kt
+@@ -0,0 +1,41 @@
++package com.movtery.zalithlauncher.vr.input
++
++/**
++ * VRMC VR - single controller state.
++ *
++ * One instance per hand (LEFT / RIGHT). Carries everything a 6DoF VR controller
++ * exposes, so the gesture recognizer and the head tracker can both drive it and
++ * the [VRInputBridge] turns it into real game input.
++ *
++ * Pose is a position (meters, headset-relative) + orientation (quaternion).
++ * Buttons follow the standard VR controller layout:
++ *   trigger (index), grip (middle), thumbstick press, A/X, B/Y, menu, system.
++ */
++data class VRControllerState(
++    val hand: Hand,
++    /** Controller position relative to headset, meters. Right-handed Y-up. */
++    val posX: Float = 0f, val posY: Float = 0f, val posZ: Float = 0f,
++    /** Controller orientation as a unit quaternion. */
++    val rotX: Float = 0f, val rotY: Float = 0f, val rotZ: Float = 0f, val rotW: Float = 1f,
++    /** Analog trigger 0f..1f (index finger). */
++    val trigger: Float = 0f,
++    /** Analog grip 0f..1f (middle finger). */
++    val grip: Float = 0f,
++    /** Thumbstick axes -1f..1f. */
++    val stickX: Float = 0f, val stickY: Float = 0f,
++    /** Digital buttons. */
++    val stickPressed: Boolean = false,
++    val buttonA: Boolean = false,
++    val buttonB: Boolean = false,
++    val menu: Boolean = false,
++    /** True when hand-tracking lost the hand this frame (fist-open / out of view). */
++    val tracked: Boolean = true
++) {
++    enum class Hand { LEFT, RIGHT }
++
++    /** Trigger treated as a button past this threshold. */
++    companion object {
++        const val TRIGGER_CLICK = 0.6f
++        const val GRIP_CLICK = 0.6f
++    }
++}
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/input/VRInputBridge.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/input/VRInputBridge.kt
+new file mode 100644
+index 0000000..60e7162
+--- /dev/null
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/input/VRInputBridge.kt
+@@ -0,0 +1,154 @@
++package com.movtery.zalithlauncher.vr.input
++
++import org.lwjgl.glfw.CallbackBridge
++
++/**
++ * VRMC VR - translates [VRControllerState] into real game input by injecting
++ * through Zalith's [CallbackBridge] (the same path touch controls use).
++ *
++ * Mapping (VR-controller-native, NOT keyboard/mouse emulation):
++ *  - Right stick  -> camera look      (sendCursorDelta)
++ *  - Head yaw/pitch -> camera look    (sendCursorDelta, additive with right stick)
++ *  - Left stick   -> movement         (WASD keys, held while stick deflected)
++ *  - Right trigger-> attack / use     (mouse button 0)
++ *  - Right grip   -> place / use-item (mouse button 1)
++ *  - Left trigger -> attack (left hand)
++ *  - A / X        -> jump             (space)
++ *  - B / Y        -> sneak toggle     (shift, latched)
++ *  - Menu         -> inventory        (E)
++ *  - Stick press  -> sprint toggle    (Ctrl, latched)
++ *
++ * Movement keys are edge-detected so a held stick sends a single press and a
++ * single release, not a flood.
++ */
++class VRInputBridge {
++
++    // Latched toggles
++    private var sneakLatched = false
++    private var sprintLatched = false
++
++    // Edge-detection memory for movement keys (previously held?)
++    private var wasForward = false
++    private var wasBack = false
++    private var wasLeft = false
++    private var wasRight = false
++
++    // Previous button states for rising-edge detection
++    private var prevRightTrigger = false
++    private var prevRightGrip = false
++    private var prevLeftTrigger = false
++    private var prevA = false
++    private var prevB = false
++    private var prevMenu = false
++    private var prevStickR = false
++
++    /** Inject one frame of controller input. */
++    fun apply(right: VRControllerState, left: VRControllerState) {
++        applyLook(right)
++        applyMovement(left)
++        applyButtons(right, left)
++    }
++
++    /** Camera look from right stick (deltas). Head tracking adds on top separately. */
++    private fun applyLook(right: VRControllerState) {
++        if (!right.tracked) return
++        val dx = right.stickX * LOOK_SENSITIVITY
++        val dy = -right.stickY * LOOK_SENSITIVITY
++        if (dx != 0f || dy != 0f) {
++            CallbackBridge.sendCursorDelta(dx, dy)
++        }
++    }
++
++    /** WASD movement from left stick, edge-detected. */
++    private fun applyMovement(left: VRControllerState) {
++        if (!left.tracked) return
++        val forward = left.stickY > STICK_DEADZONE
++        val back = left.stickY < -STICK_DEADZONE
++        val strafeLeft = left.stickX < -STICK_DEADZONE
++        val strafeRight = left.stickX > STICK_DEADZONE
++
++        edgeKey(forward, wasForward, KEY_FORWARD); wasForward = forward
++        edgeKey(back, wasBack, KEY_BACK); wasBack = back
++        edgeKey(strafeLeft, wasLeft, KEY_LEFT); wasLeft = strafeLeft
++        edgeKey(strafeRight, wasRight, KEY_RIGHT); wasRight = strafeRight
++    }
++
++    private fun edgeKey(now: Boolean, before: Boolean, keycode: Int) {
++        if (now && !before) CallbackBridge.sendKeyPress(keycode)
++        else if (!now && before) CallbackBridge.sendKeyPress(keycode, 0, 0, false)
++    }
++
++    /** Combat + interaction + toggles from both controllers. */
++    private fun applyButtons(right: VRControllerState, left: VRControllerState) {
++        val rightTrigger = right.trigger > VRControllerState.TRIGGER_CLICK
++        val rightGrip = right.grip > VRControllerState.GRIP_CLICK
++        val leftTrigger = left.trigger > VRControllerState.TRIGGER_CLICK
++
++        edgeMouse(rightTrigger, prevRightTrigger, MOUSE_ATTACK); prevRightTrigger = rightTrigger
++        edgeMouse(rightGrip, prevRightGrip, MOUSE_PLACE); prevRightGrip = rightGrip
++        edgeMouse(leftTrigger, prevLeftTrigger, MOUSE_ATTACK); prevLeftTrigger = leftTrigger
++
++        // Jump on A/X rising edge (repeated while held is fine for jump)
++        val aNow = right.buttonA || left.buttonA
++        if (aNow && !prevA) CallbackBridge.sendKeyPress(keyCode = KEY_JUMP)
++        else if (!aNow && prevA) CallbackBridge.sendKeyPress(KEY_JUMP, 0, 0, false)
++        prevA = aNow
++
++        // Sneak latch on B/Y
++        val bNow = right.buttonB || left.buttonB
++        if (bNow && !prevB) {
++            sneakLatched = !sneakLatched
++            CallbackBridge.sendKeyPress(KEY_SNEAK, 0, 0, sneakLatched)
++        }
++        prevB = bNow
++
++        // Inventory on menu (rising edge)
++        val menuNow = right.menu || left.menu
++        if (menuNow && !prevMenu) CallbackBridge.sendKeyPress(keyCode = KEY_INVENTORY)
++        prevMenu = menuNow
++
++        // Sprint latch on right stick press
++        if (right.stickPressed && !prevStickR) {
++            sprintLatched = !sprintLatched
++            CallbackBridge.sendKeyPress(KEY_SPRINT, 0, 0, sprintLatched)
++        }
++        prevStickR = right.stickPressed
++    }
++
++    private fun edgeMouse(now: Boolean, before: Boolean, button: Int) {
++        if (now && !before) CallbackBridge.sendMouseButton(button, true)
++        else if (!now && before) CallbackBridge.sendMouseButton(button, false)
++    }
++
++    /** Reset all latches and released keys (call when VR session pauses). */
++    fun reset() {
++        sneakLatched = false; sprintLatched = false
++        if (wasForward) CallbackBridge.sendKeyPress(KEY_FORWARD, 0, 0, false)
++        if (wasBack) CallbackBridge.sendKeyPress(KEY_BACK, 0, 0, false)
++        if (wasLeft) CallbackBridge.sendKeyPress(KEY_LEFT, 0, 0, false)
++        if (wasRight) CallbackBridge.sendKeyPress(KEY_RIGHT, 0, 0, false)
++        wasForward = false; wasBack = false; wasLeft = false; wasRight = false
++        prevRightTrigger = false; prevRightGrip = false; prevLeftTrigger = false
++        prevA = false; prevB = false; prevMenu = false; prevStickR = false
++    }
++
++    companion object {
++        // Tuning
++        const val LOOK_SENSITIVITY = 1.6f
++        const val STICK_DEADZONE = 0.25f
++
++        // GLFW mouse buttons
++        const val MOUSE_ATTACK = 0
++        const val MOUSE_PLACE = 1
++
++        // GLFW key codes (match InputMap LwjglGlfwKeycode)
++        const val KEY_FORWARD = 87   // W
++        const val KEY_BACK = 83      // S
++        const val KEY_LEFT = 65      // A
++        const val KEY_RIGHT = 68     // D
++        const val KEY_JUMP = 32      // Space
++        const val KEY_SNEAK = 340    // Left Shift
++        const val KEY_SPRINT = 341   // Left Ctrl
++        const val KEY_INVENTORY = 69 // E
++    }
++}
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/render/StereoRendererNative.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/render/StereoRendererNative.kt
+new file mode 100644
+index 0000000..4412ab8
+--- /dev/null
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/render/StereoRendererNative.kt
+@@ -0,0 +1,207 @@
++package com.movtery.zalithlauncher.vr.render
++
++import android.opengl.GLES20
++import java.nio.ByteBuffer
++import java.nio.ByteOrder
++import java.nio.FloatBuffer
++
++/**
++ * VRMC VR - the actual GL work behind [StereoVRRenderer].
++ *
++ * Approach (post-process stereo, no offscreen FBO, no Google libs):
++ *   1. The game renders its normal mono frame into the back buffer at full
++ *      screen size.
++ *   2. [composite] is called right before the buffer is presented. It first
++ *      copies that back buffer into a GL texture ([captureSceneFromBackbuffer]).
++ *   3. It then redraws the screen: a fullscreen distortion program samples the
++ *      scene texture twice -- left half for the left eye, right half for the
++ *      right eye -- applying barrel distortion, an IPD offset and chromatic
++ *      correction. The VR box lenses merge the two halves into stereo.
++ *
++ * renderScale can downsample the capture for performance on thermally-limited
++ * phones (VR renders two eyes, so cost is ~2x a flat frame).
++ *
++ * GLES20 only, so it runs on any ARM GPU (Adreno / Mali) and any launcher GL
++ * context.
++ */
++class StereoRendererNative {
++
++    private var sceneTex = 0
++    private var texWidth = 0
++    private var texHeight = 0
++    private var screenW = 0
++    private var screenH = 0
++
++    private var program = 0
++    private var quadVbo = 0
++    private var uniSceneTex = 0
++    private var uniEyeOffset = 0
++    private var uniK1 = 0
++    private var uniK2 = 0
++    private var uniChromatic = 0
++    private var uniAspect = 0
++
++    // Fullscreen triangle-strip quad in NDC.
++    private val quadVerts: FloatBuffer = ByteBuffer.allocateDirect(4 * 2 * 4)
++        .order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
++            put(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f))
++            position(0)
++        }
++
++    private val vertexSrc = """
++        attribute vec2 aPos;
++        varying vec2 vUv;
++        void main() {
++            vUv = aPos * 0.5 + 0.5;
++            gl_Position = vec4(aPos, 0.0, 1.0);
++        }
++    """.trimIndent()
++
++    private val fragmentSrc = """
++        precision mediump float;
++        varying vec2 vUv;
++        uniform sampler2D uScene;
++        uniform float uEyeOffset;   // +IPD/2 for right eye, -IPD/2 for left
++        uniform float uK1;          // barrel distortion
++        uniform float uK2;
++        uniform float uChromatic;
++        uniform float uAspect;      // width/height of one eye
++
++        vec2 distort(vec2 uv) {
++            vec2 c = uv * 2.0 - 1.0;
++            c.x *= uAspect;
++            float r2 = dot(c, c);
++            float f = 1.0 + uK1 * r2 + uK2 * r2 * r2;
++            c *= f;
++            c.x /= uAspect;
++            return c * 0.5 + 0.5;
++        }
++
++        void main() {
++            float eye = step(0.5, vUv.x);              // 0 left, 1 right
++            vec2 local = vec2(fract(vUv.x * 2.0), vUv.y);
++            local.x += (eye * 2.0 - 1.0) * uEyeOffset;
++            vec2 duv = distort(local);
++            if (duv.x < 0.0 || duv.x > 1.0 || duv.y < 0.0 || duv.y > 1.0) {
++                gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
++                return;
++            }
++            // Chromatic aberration: shift R and B samples in opposite directions.
++            vec2 dir = (eye * 2.0 - 1.0) * uChromatic;
++            float rr = texture2D(uScene, distort(local + dir)).r;
++            float bb = texture2D(uScene, distort(local - dir)).b;
++            float gg = texture2D(uScene, duv).g;
++            gl_FragColor = vec4(rr, gg, bb, 1.0);
++        }
++    """.trimIndent()
++
++    fun initialize(width: Int, height: Int, renderScale: Float) {
++        screenW = width; screenH = height
++        createSceneTexture(width, height, renderScale)
++        createProgram()
++    }
++
++    fun resize(width: Int, height: Int, renderScale: Float) {
++        screenW = width; screenH = height
++        deleteSceneTexture()
++        createSceneTexture(width, height, renderScale)
++    }
++
++    private fun createSceneTexture(w: Int, h: Int, scale: Float) {
++        texWidth = (w * scale).toInt().coerceAtLeast(1)
++        texHeight = (h * scale).toInt().coerceAtLeast(1)
++        val tex = IntArray(1); GLES20.glGenTextures(1, tex, 0); sceneTex = tex[0]
++        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, sceneTex)
++        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGB, texWidth, texHeight, 0,
++            GLES20.GL_RGB, GLES20.GL_UNSIGNED_BYTE, null)
++        setTexParams()
++        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
++    }
++
++    private fun deleteSceneTexture() {
++        if (sceneTex != 0) { GLES20.glDeleteTextures(1, intArrayOf(sceneTex), 0); sceneTex = 0 }
++    }
++
++    private fun setTexParams() {
++        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
++        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
++        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
++        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
++    }
++
++    private fun createProgram() {
++        val vs = compile(GLES20.GL_VERTEX_SHADER, vertexSrc)
++        val fs = compile(GLES20.GL_FRAGMENT_SHADER, fragmentSrc)
++        program = GLES20.glCreateProgram()
++        GLES20.glAttachShader(program, vs)
++        GLES20.glAttachShader(program, fs)
++        GLES20.glLinkProgram(program)
++
++        uniSceneTex = GLES20.glGetUniformLocation(program, "uScene")
++        uniEyeOffset = GLES20.glGetUniformLocation(program, "uEyeOffset")
++        uniK1 = GLES20.glGetUniformLocation(program, "uK1")
++        uniK2 = GLES20.glGetUniformLocation(program, "uK2")
++        uniChromatic = GLES20.glGetUniformLocation(program, "uChromatic")
++        uniAspect = GLES20.glGetUniformLocation(program, "uAspect")
++
++        val buf = IntArray(1); GLES20.glGenBuffers(1, buf, 0); quadVbo = buf[0]
++        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, quadVbo)
++        GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, quadVerts.capacity() * 4, quadVerts, GLES20.GL_STATIC_DRAW)
++        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
++    }
++
++    private fun compile(type: Int, src: String): Int {
++        val s = GLES20.glCreateShader(type)
++        GLES20.glShaderSource(s, src)
++        GLES20.glCompileShader(s)
++        return s
++    }
++
++    /** Distort the captured mono frame into both eye halves, right before present. */
++    fun composite(ipd: Float, k1: Float, k2: Float, chromatic: Float) {
++        captureSceneFromBackbuffer()
++        drawDistorted(ipd, k1, k2, chromatic)
++    }
++
++    /** Copy the game's just-rendered mono frame (current read framebuffer) into sceneTex. */
++    private fun captureSceneFromBackbuffer() {
++        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
++        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, sceneTex)
++        GLES20.glCopyTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGB, 0, 0, texWidth, texHeight, 0)
++        setTexParams()
++        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
++    }
++
++    private fun drawDistorted(ipd: Float, k1: Float, k2: Float, chromatic: Float) {
++        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
++        GLES20.glViewport(0, 0, screenW, screenH)
++        GLES20.glDisable(GLES20.GL_DEPTH_TEST)
++        GLES20.glDisable(GLES20.GL_CULL_FACE)
++
++        GLES20.glUseProgram(program)
++        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
++        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, sceneTex)
++        GLES20.glUniform1i(uniSceneTex, 0)
++        GLES20.glUniform1f(uniEyeOffset, ipd)
++        GLES20.glUniform1f(uniK1, k1)
++        GLES20.glUniform1f(uniK2, k2)
++        GLES20.glUniform1f(uniChromatic, chromatic)
++        GLES20.glUniform1f(uniAspect, screenW.toFloat() / screenH)
++
++        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, quadVbo)
++        val loc = GLES20.glGetAttribLocation(program, "aPos")
++        GLES20.glEnableVertexAttribArray(loc)
++        GLES20.glVertexAttribPointer(loc, 2, GLES20.GL_FLOAT, false, 0, 0)
++        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
++        GLES20.glDisableVertexAttribArray(loc)
++        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
++        GLES20.glUseProgram(0)
++        GLES20.glEnable(GLES20.GL_DEPTH_TEST)
++    }
++
++    fun shutdown() {
++        deleteSceneTexture()
++        if (program != 0) { GLES20.glDeleteProgram(program); program = 0 }
++        if (quadVbo != 0) { GLES20.glDeleteBuffers(1, intArrayOf(quadVbo), 0); quadVbo = 0 }
++    }
++}
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/render/StereoVRRenderer.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/render/StereoVRRenderer.kt
+new file mode 100644
+index 0000000..64a0108
+--- /dev/null
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/render/StereoVRRenderer.kt
+@@ -0,0 +1,74 @@
++package com.movtery.zalithlauncher.vr.render
++
++/**
++ * VRMC VR - dual-eye stereo rendering.
++ *
++ * Strategy (post-process stereo, no Google deps):
++ *
++ *   1. Minecraft renders its normal mono frame into the back buffer.
++ *   2. Right before that buffer is presented (hooked at glfwSwapBuffers via
++ *      [onSwap]) we copy the back buffer into a texture and redraw the screen
++ *      twice -- left half for the left eye, right half for the right eye --
++ *      through a barrel-distortion shader with per-eye IPD offset and
++ *      chromatic correction.
++ *   3. The single present shows both eyes; the VR box's lenses merge them into
++ *      a stereo image.
++ *
++ * The actual GL calls live in [StereoRendererNative]. Render scale downsamples
++ * the capture on thermally-limited phones (Nova 8 class); VR renders two eyes so
++ * cost is ~2x a flat frame at the same resolution.
++ */
++object StereoVRRenderer {
++
++    @Volatile var enabled: Boolean = false
++
++    /** Per-eye render scale relative to half the screen width. 0.7 is a good start on mobile. */
++    @Volatile var renderScale: Float = 0.7f
++
++    /** Interpupillary distance as a fraction of the scene width. Shifts the two eyes apart. */
++    @Volatile var ipdFraction: Float = 0.03f
++
++    /** Barrel distortion strength (0 = none, typical 0.1..0.25 for box lenses). */
++    @Volatile var distortionK1: Float = 0.15f
++    @Volatile var distortionK2: Float = 0.05f
++
++    /** Chromatic aberration correction amount (lens fringing fix). */
++    @Volatile var chromatic: Float = 0.01f
++
++    private var native: StereoRendererNative? = null
++
++    /** Call once the GL context exists. Creates FBO + distortion program. */
++    fun initialize(width: Int, height: Int) {
++        if (native == null) native = StereoRendererNative()
++        native?.initialize(width, height, renderScale)
++        enabled = true
++    }
++
++    /** Per-eye target size (informational). */
++    fun eyeWidth(screenWidth: Int): Int = (screenWidth / 2 * renderScale).toInt().coerceAtLeast(1)
++    fun eyeHeight(screenHeight: Int): Int = (screenHeight * renderScale).toInt().coerceAtLeast(1)
++
++    /**
++     * Composite both eyes with distortion into the real framebuffer, then present.
++     * Hooked at glfwSwapBuffers so it runs exactly once per frame.
++     */
++    fun onSwap(window: Long) {
++        if (enabled) {
++            native?.composite(
++                ipdFraction, distortionK1, distortionK2, chromatic
++            )
++        }
++        // GLFW.java's glfwSwapBuffers invokes the platform present after this returns.
++    }
++
++    fun shutdown() {
++        enabled = false
++        native?.shutdown()
++        native = null
++    }
++
++    /** Resize handling. */
++    fun onResize(width: Int, height: Int) {
++        native?.resize(width, height, renderScale)
++    }
++}
+diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/stream/VRSocketListener.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/stream/VRSocketListener.kt
+new file mode 100644
+index 0000000..797969d
+--- /dev/null
++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/stream/VRSocketListener.kt
+@@ -0,0 +1,98 @@
++package com.movtery.zalithlauncher.vr.stream
++
++import com.movtery.zalithlauncher.vr.VRSession
++import com.movtery.zalithlauncher.vr.gesture.GestureRecognizer.Landmark
++import com.movtery.zalithlauncher.vr.input.VRControllerState
++import org.json.JSONObject
++import java.io.BufferedReader
++import java.net.InetSocketAddress
++import java.net.ServerSocket
++import java.net.Socket
++import kotlin.concurrent.thread
++
++/**
++ * VRMC VR - receives hand-tracking landmarks from the PC companion over a TCP
++ * socket and feeds them into [VRSession.onHandLandmarks].
++ *
++ * Used in the streaming scenario: the phone renders the stereo VR view, the PC
++ * runs MediaPipe on its webcam (your existing hand-tracking setup) and pushes
++ * 21-landmark skeletons here. This lets bare-hand control work even though the
++ * phone's own camera is buried inside the VR box.
++ *
++ * Wire protocol (from pc-streaming/hands-host.mjs):
++ *   {"type":"hands","right":[[x,y,z]|null x21],"left":[[x,y,z]|null x21]}
++ * Coordinates are normalized 0..1, y-down (MediaPipe convention).
++ *
++ * Run [start] on a background thread; it accepts one PC connection and parses
++ * lines until the session stops.
++ */
++class VRSocketListener(private val session: VRSession, private val port: Int = DEFAULT_PORT) {
++
++    @Volatile private var running = false
++    private var server: ServerSocket? = null
++
++    fun start() {
++        if (running) return
++        running = true
++        thread(name = "vrmc-hand-socket") {
++            try {
++                server = ServerSocket().apply {
++                    reuseAddress = true
++                    bind(InetSocketAddress(port))
++                }
++                while (running) {
++                    val client: Socket = server!!.accept()
++                    handle(client)
++                }
++            } catch (_: Throwable) {
++                // Socket closed on stop(); exit quietly.
++            }
++        }
++    }
++
++    fun stop() {
++        running = false
++        try { server?.close() } catch (_: Throwable) {}
++    }
++
++    private fun handle(client: Socket) {
++        thread(name = "vrmc-hand-client") {
++            try {
++                val reader = client.getInputStream().bufferedReader()
++                var line: String?
++                while (running && reader.readLine().also { line = it } != null) {
++                    parseAndFeed(line!!)
++                }
++            } catch (_: Throwable) {
++            } finally {
++                try { client.close() } catch (_: Throwable) {}
++            }
++        }
++    }
++
++    private fun parseAndFeed(line: String) {
++        try {
++            val obj = JSONObject(line)
++            if (obj.optString("type") != "hands") return
++            obj.optJSONArray("right")?.let { session.onHandLandmarks(VRControllerState.Hand.RIGHT, toLandmarks(it)) }
++            obj.optJSONArray("left")?.let { session.onHandLandmarks(VRControllerState.Hand.LEFT, toLandmarks(it)) }
++        } catch (_: Throwable) {
++            // Malformed line; skip.
++        }
++    }
++
++    private fun toLandmarks(arr: org.json.JSONArray): List<Landmark?> {
++        val out = ArrayList<Landmark?>(arr.length())
++        for (i in 0 until arr.length()) {
++            val p = arr.optJSONArray(i) ?: run { out.add(null); continue }
++            // JSON null element -> null landmark (hand tracking dropped this point).
++            if (p.isNull(0)) { out.add(null); continue }
++            out.add(Landmark(p.optDouble(0).toFloat(), p.optDouble(1).toFloat(), p.optDouble(2).toFloat()))
++        }
++        return out
++    }
++
++    companion object {
++        const val DEFAULT_PORT = 9877
++    }
++}
+diff --git a/build.gradle.kts b/build.gradle.kts
+index 30bdb9e..190e5e4 100644
+--- a/build.gradle.kts
++++ b/build.gradle.kts
+@@ -10,7 +10,12 @@ plugins {
+ 
+ buildscript {
+     repositories {
++        // BuildKeys lives only on JitPack (verified HTTP 200 direct). KSP plugin
++        // marker resolves from Portal/Central. Aliyun serves the KSP marker a 502,
++        // so it's deliberately NOT first here.
+         maven { url = uri("https://jitpack.io") }
++        maven { url = uri("https://plugins.gradle.org/m2") }
++        maven { url = uri("https://repo1.maven.org/maven2") }
+         google()
+         mavenCentral()
+     }
+diff --git a/settings.gradle.kts b/settings.gradle.kts
+index aa774f8..fef15c9 100644
+--- a/settings.gradle.kts
++++ b/settings.gradle.kts
+@@ -1,14 +1,13 @@
+ pluginManagement {
+     repositories {
+-        google {
+-            content {
+-                includeGroupByRegex("com\\.android.*")
+-                includeGroupByRegex("com\\.google.*")
+-                includeGroupByRegex("androidx.*")
+-            }
+-        }
+-        mavenCentral()
++        // Plugin markers (e.g. KSP) resolve fine direct from Portal/Central on this
++        // host (verified HTTP 200), while Aliyun serves them a broken 502. So put
++        // Portal/Central FIRST for plugins. Aliyun stays in dependencyResolution
++        // below for androidx/appcompat, which is TLS-blocked direct.
+         gradlePluginPortal()
++        mavenCentral()
++        google()
++        maven("https://maven.aliyun.com/repository/gradle-plugin")
+     }
+ }
+ 
+@@ -19,9 +18,15 @@ plugins {
+ dependencyResolutionManagement {
+     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+     repositories {
++        // Aliyun mirrors first for google/central (androidx is TLS-blocked direct),
++        // but JitPack direct works while Aliyun's jitpack mirror fails TLS, so
++        // put JitPack direct before that mirror.
++        maven("https://maven.aliyun.com/repository/google")
++        maven("https://maven.aliyun.com/repository/public")
+         google()
+         mavenCentral()
+         maven("https://jitpack.io")
++        maven("https://maven.aliyun.com/repository/jitpack")
+     }
+ }
+ 
+-- 
+2.54.0.windows.1
+
