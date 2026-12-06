@@ -37,6 +37,12 @@ jobs:
             -H "Accept: application/vnd.github.raw" -o vrmc.patch
           echo "patch size: $(wc -l < vrmc.patch) lines"
           git apply --3way vrmc.patch || git apply vrmc.patch
+          # The VR patch carries Aliyun mirrors (needed on the author's 8GB local box),
+          # but on CI they break resolution (Aliyun lacks some artifacts like kaml).
+          # CI runners reach Google Maven/Central directly, so strip the mirrors.
+          sed -i '/maven.aliyun.com/d' settings.gradle.kts build.gradle.kts
+          echo "=== aliyun refs left (should be 0) ==="
+          grep -c "maven.aliyun.com" settings.gradle.kts build.gradle.kts || true
           echo "=== VR files present? ==="
           ls ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/ 2>/dev/null
 
