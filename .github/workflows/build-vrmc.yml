@@ -1,0 +1,64 @@
+name: Build VRMC APK (upstream + VR patch)
+
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: 'ABI variant to build'
+        required: true
+        default: 'arm64'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      KEY_PASSWORD: ""
+      STORE_PASSWORD: ""
+      OAUTH_CLIENT_ID: ""
+      CURSEFORGE_API_KEY: ""
+      LEGAL_DOCS_TOKEN: ""
+
+    steps:
+      - name: Checkout upstream Zalith2
+        uses: actions/checkout@v6
+        with:
+          repository: ZalithLauncher/ZalithLauncher2
+          ref: main
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Apply VRMC VR patch
+        run: |
+          git apply --3way "$GITHUB_WORKSPACE/vrmc.patch" || git apply "$GITHUB_WORKSPACE/vrmc.patch"
+          echo "=== VR files present? ==="
+          ls ZalithLauncher/src/main/java/com/movtery/zalithlauncher/vr/ 2>/dev/null
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v5
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build APK (${{ github.event.inputs.variant }})
+        run: |
+          ./gradlew :ZalithLauncher:assembleDebug \
+            -PprojectArch=${{ github.event.inputs.variant }} \
+            --console=plain --stacktrace
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: VRMC-${{ github.event.inputs.variant }}-debug
+          path: ZalithLauncher/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
